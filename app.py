@@ -1,1020 +1,304 @@
 from pathlib import Path
 from html import escape
+from urllib.parse import quote_plus
 
 import folium
 import numpy as np
 import pandas as pd
 import streamlit as st
-
 from sklearn.cluster import DBSCAN
 from streamlit_folium import st_folium
 
+try:
+    from streamlit_js_eval import get_geolocation
+except ImportError:
+    get_geolocation = None
 
-# ---------------- PAGE CONFIGURATION ----------------
+st.set_page_config(page_title="Vizag Jewellery Finder", page_icon="💎", layout="wide")
 
-st.set_page_config(
-    page_title="Vizag Jewellery Finder",
-    page_icon="💎",
-    layout="wide"
-)
-
-
-# ---------------- DATASET PATH ----------------
+# ---------- COLOURS AND STYLES ----------
+st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Marcellus&display=swap');
+h1,h2,h3 {font-family:'Marcellus',Georgia,serif; color:#6B1541 !important;}
+h1 {border-bottom:3px solid #B8862B; padding-bottom:.4rem;}
+[data-testid="stSidebar"] {background:#3D0C26;}
+[data-testid="stSidebar"] h1, [data-testid="stSidebar"] p,
+[data-testid="stSidebar"] label {color:#F6E7C1 !important;}
+[data-testid="stSidebar"] button p {color:#3D0C26 !important;}
+[data-testid="stMetric"] {background:#fff; border-top:3px solid #B8862B;
+    border-radius:6px; padding:12px 16px;}
+[data-testid="stMetricValue"] {color:#6B1541;}
+.stButton button, .stDownloadButton button, .stLinkButton a {
+    background:#6B1541; border:1px solid #B8862B; border-radius:8px;}
+.stButton button p, .stDownloadButton button p, .stLinkButton a p {
+    color:#FFF4D6 !important; font-weight:600;}
+.stButton button:hover, .stDownloadButton button:hover, .stLinkButton a:hover {
+    background:#8E2258; border-color:#E0B24F;}
+</style>""", unsafe_allow_html=True)
 
 CSV_NAME = "vizag_55_shops_demo.csv"
-
 CSV_PATH = Path(__file__).parent / CSV_NAME
-
-REQUIRED = [
-    "Shop Name",
-    "Area",
-    "Address",
-    "Phone",
-    "Latitude",
-    "Longitude",
-    "Source URL"
-]
-
+REQUIRED = ["Shop Name", "Area", "Address", "Phone", "Latitude", "Longitude", "Source URL"]
 EARTH_RADIUS_KM = 6371.0088
-
-
-# ---------------- LOAD DATASET ----------------
-
-def read_data(upload):
-
-    if upload is not None:
-
-        return pd.read_csv(
-            upload,
-            dtype=str,
-            keep_default_na=False,
-            encoding="utf-8-sig"
-        )
-
-    return pd.read_csv(
-        CSV_PATH,
-        dtype=str,
-        keep_default_na=False,
-        encoding="utf-8-sig"
-    )
-
-
-# ---------------- DATA CLEANING ----------------
-
+NO_PHONE = "Not available"
+# ---------- DATA ----------
 def clean_data(raw):
-
     df = raw.copy()
-
-    # Remove extra spaces
-
     for col in REQUIRED:
-
-        df[col] = (
-            df[col]
-            .astype(str)
-            .str.strip()
-            .str.replace(r"\s+", " ", regex=True)
-        )
-
-    # Standardize area names
-
-    area_names = {
-        "dwaraka nagar": "Dwarakanagar",
-        "dwarakanagar": "Dwarakanagar",
-        "gajuwaka": "Gajuwaka",
-        "new gajuwaka": "New Gajuwaka"
-    }
-
-    df["Area"] = df["Area"].map(
-        lambda x: area_names.get(
-            x.casefold(),
-            x or "Unknown"
-        )
-    )
-
-    # Handle missing phone numbers
-
-    df["Phone"] = df["Phone"].replace(
-        "",
-        "Not available"
-    )
-
-    # Convert coordinates into numbers
-
-    df["Latitude"] = pd.to_numeric(
-        df["Latitude"],
-        errors="coerce"
-    )
-
-    df["Longitude"] = pd.to_numeric(
-        df["Longitude"],
-        errors="coerce"
-    )
-
-    # Validate coordinates
-
-    df.loc[
-        ~df["Latitude"].between(-90, 90),
-        "Latitude"
-    ] = np.nan
-
-    df.loc[
-        ~df["Longitude"].between(-180, 180),
-        "Longitude"
-    ] = np.nan
-
-    # Remove records without shop names
-
-    df = df[
-        df["Shop Name"].ne("")
-    ].copy()
-
-    # Remove duplicate branches
-
-    df["_key"] = (
-        df["Shop Name"].str.casefold()
-        + "|"
-        + df["Address"].str.casefold()
-    )
-
-    df = (
-        df.drop_duplicates("_key")
-        .drop(columns="_key")
-        .reset_index(drop=True)
-    )
-
-    return df
+        df[col] = df[col].astype(str).str.strip().str.replace(r"\s+", " ", regex=True)
+    names = {"dwaraka nagar": "Dwarakanagar", "dwarakanagar": "Dwarakanagar",
+             "gajuwaka": "Gajuwaka", "new gajuwaka": "New Gajuwaka"}
+    df["Area"] = df["Area"].map(lambda x: names.get(x.casefold(), x or "Unknown"))
+    df["Phone"] = df["Phone"].replace("", NO_PHONE)
+    for col, limit in [("Latitude", 90), ("Longitude", 180)]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+        df.loc[~df[col].between(-limit, limit), col] = np.nan
+    df = df[df["Shop Name"].ne("")]
+    key = df["Shop Name"].str.casefold() + "|" + df["Address"].str.casefold()
+    return df[~key.duplicated()].reset_index(drop=True)
 
 
-# ---------------- VALID COORDINATES ----------------
-
-def with_coordinates(df):
-
-    return df.dropna(
-        subset=["Latitude", "Longitude"]
-    ).copy()
-
-
-# ---------------- HAVERSINE DISTANCE ----------------
-
-def distance_km(
-    lat,
-    lon,
-    shop_lats,
-    shop_lons
-):
-
-    lat1, lon1 = np.radians(
-        [lat, lon]
-    )
-
-    lat2 = np.radians(
-        np.asarray(shop_lats, dtype=float)
-    )
-
-    lon2 = np.radians(
-        np.asarray(shop_lons, dtype=float)
-    )
-
-    a = (
-        np.sin((lat2 - lat1) / 2) ** 2
-        +
-        np.cos(lat1)
-        * np.cos(lat2)
-        * np.sin((lon2 - lon1) / 2) ** 2
-    )
-
-    return (
-        2
-        * EARTH_RADIUS_KM
-        * np.arcsin(
-            np.sqrt(np.clip(a, 0, 1))
-        )
-    )
+def distance_km(lat, lon, lats, lons):
+    lat1, lon1 = np.radians([lat, lon])
+    lat2, lon2 = np.radians(lats), np.radians(lons)
+    a = (np.sin((lat2 - lat1) / 2) ** 2
+         + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2)
+    return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
 
 
-# ---------------- CREATE INTERACTIVE MAP ----------------
-
-def make_map(
-    df,
-    origin=None,
-    cluster_col=None
-):
-
-    points = with_coordinates(df)
-
-    if origin is not None:
-
-        center = list(origin)
-
-    elif not points.empty:
-
-        center = [
-            points["Latitude"].mean(),
-            points["Longitude"].mean()
-        ]
-
-    else:
-
-        center = [17.72, 83.30]
-
-    m = folium.Map(
-        location=center,
-        zoom_start=12,
-        tiles="OpenStreetMap"
-    )
-
-    colors = [
-        "blue",
-        "green",
-        "purple",
-        "orange",
-        "darkred",
-        "cadetblue",
-        "darkgreen",
-        "darkblue",
-        "pink"
-    ]
-
+def show_map(df, key, origin=None, cluster_col=None, radius=None):
+    points = df.dropna(subset=["Latitude", "Longitude"])
+    center = origin or ([points["Latitude"].mean(), points["Longitude"].mean()]
+                        if len(points) else [17.72, 83.30])
+    m = folium.Map(location=center, zoom_start=12, tiles=st.session_state["tiles"])
+    colors = ["purple", "green", "blue", "orange", "darkred", "cadetblue"]
     for _, row in points.iterrows():
-
-        color = "blue"
-
-        if cluster_col is not None:
-
+        color = "purple"
+        if cluster_col:
             label = int(row[cluster_col])
-
-            if label == -1:
-
-                color = "gray"
-
-            else:
-
-                color = colors[
-                    label % len(colors)
-                ]
-
-        name = escape(
-            str(row["Shop Name"])
-        )
-
-        address = escape(
-            str(row["Address"])
-        )
-
-        phone = escape(
-            str(row["Phone"])
-        )
-
-        popup = folium.Popup(
-            f"<b>{name}</b><br>"
-            f"{address}<br>"
-            f"Phone: {phone}",
-            max_width=300
-        )
-
+            color = "gray" if label == -1 else colors[label % len(colors)]
         folium.Marker(
-            location=[
-                row["Latitude"],
-                row["Longitude"]
-            ],
-            tooltip=name,
-            popup=popup,
-            icon=folium.Icon(
-                color=color
-            )
+            [row["Latitude"], row["Longitude"]],
+            tooltip=escape(row["Shop Name"]),
+            popup=folium.Popup(f"<b>{escape(row['Shop Name'])}</b><br>{escape(row['Address'])}"
+                               f"<br>Phone: {escape(row['Phone'])}", max_width=300),
+            icon=folium.Icon(color=color),
         ).add_to(m)
-
-    # Show selected search center
-
-    if origin is not None:
-
-        folium.Marker(
-            location=list(origin),
-            tooltip="Search center",
-            icon=folium.Icon(
-                color="red",
-                icon="home"
-            )
-        ).add_to(m)
-
-    return m
-
-
-def show_map(
-    df,
-    key,
-    origin=None,
-    cluster_col=None
-):
-
-    st_folium(
-        make_map(
-            df,
-            origin,
-            cluster_col
-        ),
-        height=480,
-        use_container_width=True,
-        returned_objects=[],
-        key=key
-    )
+    if origin:
+        folium.Marker(origin, tooltip="You are searching from here",
+                      icon=folium.Icon(color="red", icon="home")).add_to(m)
+        if radius:
+            folium.Circle(origin, radius=radius * 1000, color="#B8862B", fill=True,
+                          fill_opacity=0.08).add_to(m)
+    return st_folium(m, height=480, use_container_width=True, key=key,
+                     returned_objects=["last_object_clicked_tooltip"])
+    def shop_card(i, row):
+    with st.container(border=True):
+        st.subheader(row["Shop Name"])
+        distance = f"**{row['Distance (km)']:.2f} km** away, " if "Distance (km)" in row else ""
+        st.write(f"{distance}{row['Area']}")
+        st.caption(row["Address"])
+        a, b, c = st.columns(3)
+        query = quote_plus(f"{row['Shop Name']}, {row['Address']}")
+        a.link_button("🧭 Directions", f"https://www.google.com/maps/dir/?api=1&destination={query}")
+        if row["Phone"] != NO_PHONE:
+            b.link_button("📞 Call", "tel:" + row["Phone"].replace(" ", ""))
+        else:
+            b.caption("Phone not listed")
+        saved = st.session_state["saved"]
+        shop_id = f"{row['Shop Name']}|{row['Address']}"
+        if c.button("💛 Saved" if shop_id in saved else "🤍 Save", key=f"save_{i}"):
+            saved.symmetric_difference_update({shop_id})
+            st.rerun()
 
 
-# ---------------- CSV DOWNLOAD ----------------
-
-def csv_bytes(df):
-
-    return (
-        df.to_csv(index=False)
-        .encode("utf-8-sig")
-    )
+def download(label, df, name):
+    st.download_button(label, df.to_csv(index=False).encode("utf-8-sig"), name, "text/csv")
 
 
-# ---------------- LEFT SIDEBAR ----------------
+def table(df):
+    st.dataframe(df, use_container_width=True, hide_index=True,
+                 column_config={"Source URL": st.column_config.LinkColumn(display_text="Open")})
 
+
+st.session_state.setdefault("saved", set())
+
+# ---------- SIDEBAR ----------
 with st.sidebar:
-
     st.title("💎 Vizag Jewellery")
-
-    st.caption("Shop Finder")
-
-    st.divider()
-
-    page = st.radio(
-        "Navigation",
-        [
-            "🏠 Dashboard",
-            "📂 Raw Dataset",
-            "🧹 Data Cleaning",
-            "📍 Nearby Shops",
-            "🗺️ Shop Map",
-            "🤖 Clustering",
-            "📊 Analytics"
-        ]
-    )
-
-    st.divider()
-
-    upload = st.file_uploader(
-        "Optional CSV upload",
-        type=["csv"]
-    )
-
-
-# ---------------- CHECK DATASET ----------------
+    page = st.radio("Go to", ["🏠 Dashboard", "📍 Nearby Shops", "🗺️ Shop Map",
+                              "📂 Raw Dataset", "🧹 Data Cleaning",
+                              "🤖 Clustering", "📊 Analytics"])
+    styles = {"Standard": "OpenStreetMap", "Light": "CartoDB positron", "Dark": "CartoDB dark_matter"}
+    st.session_state["tiles"] = styles[st.selectbox("Map style", list(styles))]
+    upload = st.file_uploader("Upload your own CSV", type=["csv"])
+    st.write(f"💛 Saved shops: {len(st.session_state['saved'])}")
 
 if upload is None and not CSV_PATH.exists():
-
-    st.error(
-        f"Place {CSV_NAME} beside this Python file "
-        "or upload a CSV."
-    )
-
+    st.error(f"Place {CSV_NAME} beside this Python file or upload a CSV.")
     st.stop()
-
-
 try:
-
-    raw = read_data(upload)
-
+    raw = pd.read_csv(upload if upload is not None else CSV_PATH, dtype=str,
+                      keep_default_na=False, encoding="utf-8-sig")
 except Exception as exc:
-
-    st.error(
-        f"Could not read CSV: {exc}"
-    )
-
+    st.error(f"Could not read CSV: {exc}")
     st.stop()
-
-
-missing = [
-    col for col in REQUIRED
-    if col not in raw.columns
-]
-
+missing = [c for c in REQUIRED if c not in raw.columns]
 if missing:
-
-    st.error(
-        f"Missing columns: {', '.join(missing)}"
-    )
-
+    st.error(f"Missing columns: {', '.join(missing)}")
     st.stop()
-
-
-# ---------------- PREPARE DATA ----------------
 
 clean = clean_data(raw)
+mapped = clean.dropna(subset=["Latitude", "Longitude"])
+counts = clean["Area"].value_counts().rename_axis("Area").reset_index(name="Shops")
 
-mapped = with_coordinates(clean)
-
-
-# ---------------- MAIN HEADING ----------------
-
-st.title("📍 Vizag Jewellery Finder")
-
-st.caption(
-    "Explore shop records, clean data "
-    "and find nearby locations."
-)
-
+st.title("Vizag Jewellery Finder")
 if upload is None:
-
-    st.info(
-        "Demo dataset: some coordinates are simulated. "
-        "Map distances and clusters are for demonstration "
-        "until shop locations are verified."
-    )
-
-
-# ==================================================
-# PAGE 1 - DASHBOARD
-# ==================================================
-
+    st.info("Demo dataset: some coordinates are simulated, so distances and clusters are "
+            "for demonstration until shop locations are verified.")
+# ---------- PAGES ----------
 if page == "🏠 Dashboard":
-
-    st.header("Dashboard")
-
     a, b, c, d = st.columns(4)
-
-    a.metric(
-        "Total Shops",
-        len(clean)
-    )
-
-    b.metric(
-        "Total Areas",
-        clean["Area"].nunique()
-    )
-
-    c.metric(
-        "Map Records",
-        len(mapped)
-    )
-
-    d.metric(
-        "Phones Listed",
-        clean["Phone"].ne(
-            "Not available"
-        ).sum()
-    )
-
-    st.divider()
-
-    st.subheader("Shops by Area")
-
-    counts = (
-        clean["Area"]
-        .value_counts()
-        .rename_axis("Area")
-        .reset_index(name="Shops")
-    )
-
-    st.bar_chart(
-        counts.set_index("Area")
-    )
-
-    st.subheader("Shop Overview")
-
-    st.dataframe(
-        clean,
-        use_container_width=True,
-        hide_index=True
-    )
-
-
-# ==================================================
-# PAGE 2 - RAW DATASET
-# ==================================================
-
-elif page == "📂 Raw Dataset":
-
-    st.header("Raw Dataset")
-
-    st.write(
-        f"Original records: {len(raw)}"
-    )
-
-    st.dataframe(
-        raw,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.download_button(
-        "Download Raw CSV",
-        csv_bytes(raw),
-        "raw_shops.csv",
-        "text/csv"
-    )
-
-
-# ==================================================
-# PAGE 3 - DATA CLEANING
-# ==================================================
-
-elif page == "🧹 Data Cleaning":
-
-    st.header("Data Cleaning")
-
-    a, b, c = st.columns(3)
-
-    a.metric(
-        "Before Cleaning",
-        len(raw)
-    )
-
-    b.metric(
-        "After Cleaning",
-        len(clean)
-    )
-
-    c.metric(
-        "Removed Rows",
-        len(raw) - len(clean)
-    )
-
-    st.subheader("Cleaning Operations")
-
-    st.write("""
-    - Remove extra spaces
-    - Standardize area names
-    - Remove duplicate shop records
-    - Handle missing phone numbers
-    - Convert latitude and longitude to numbers
-    - Validate coordinate ranges
-    """)
-
-    left, right = st.columns(2)
-
-    with left:
-
-        st.subheader("Before Cleaning")
-
-        st.dataframe(
-            raw.head(15),
-            use_container_width=True,
-            hide_index=True
-        )
-
-    with right:
-
-        st.subheader("After Cleaning")
-
-        st.dataframe(
-            clean.head(15),
-            use_container_width=True,
-            hide_index=True
-        )
-
-    st.subheader(
-        "Missing Values After Cleaning"
-    )
-
-    st.dataframe(
-        clean.isna()
-        .sum()
-        .rename("Missing")
-        .to_frame(),
-        use_container_width=True
-    )
-
-    st.download_button(
-        "Download Cleaned CSV",
-        csv_bytes(clean),
-        "cleaned_shops.csv",
-        "text/csv"
-    )
-
-
-# ==================================================
-# PAGE 4 - NEARBY SHOPS
-# ==================================================
+    a.metric("Total shops", len(clean))
+    b.metric("Areas", clean["Area"].nunique())
+    c.metric("Shops on map", len(mapped))
+    d.metric("Phones listed", int(clean["Phone"].ne(NO_PHONE).sum()))
+    st.subheader("Find a shop")
+    text = st.text_input("Search by shop name, area or address", placeholder="Example: Tanishq")
+    areas = st.multiselect("Filter by area", sorted(clean["Area"].unique()))
+    view = clean
+    if text:
+        blob = clean["Shop Name"] + " " + clean["Area"] + " " + clean["Address"]
+        view = view[blob.str.contains(text, case=False, regex=False)]
+    if areas:
+        view = view[view["Area"].isin(areas)]
+    st.caption(f"{len(view)} shops found")
+    table(view)
+    saved_ids = clean["Shop Name"] + "|" + clean["Address"]
+    saved_df = clean[saved_ids.isin(st.session_state["saved"])]
+    if len(saved_df):
+        st.subheader("Your saved shops")
+        table(saved_df)
+        download("Download saved shops", saved_df, "saved_shops.csv")
 
 elif page == "📍 Nearby Shops":
-
-    st.header("Nearby Shops")
-
     if mapped.empty:
-
-        st.warning(
-            "No valid coordinates are available."
-        )
-
+        st.warning("No valid coordinates are available.")
         st.stop()
-
-    mode = st.radio(
-        "Search From",
-        [
-            "Select an area",
-            "Enter coordinates"
-        ],
-        horizontal=True
-    )
-
+    mode = st.radio("Search from", ["Select an area", "Use my location", "Enter coordinates"],
+                    horizontal=True)
+    lat = lon = None
     if mode == "Select an area":
-
-        areas = sorted(
-            mapped["Area"]
-            .unique()
-            .tolist()
-        )
-
-        default = (
-            areas.index("VIP Road")
-            if "VIP Road" in areas
-            else 0
-        )
-
-        area = st.selectbox(
-            "Select your area",
-            areas,
-            index=default
-        )
-
-        area_points = mapped[
-            mapped["Area"].eq(area)
-        ]
-
-        # Approximate area search center
-
-        lat = float(
-            area_points["Latitude"].median()
-        )
-
-        lon = float(
-            area_points["Longitude"].median()
-        )
-
-        st.caption(
-            "The search center is estimated "
-            "from shops in this area."
-        )
-
+        area = st.selectbox("Your area", sorted(mapped["Area"].unique()))
+        pts = mapped[mapped["Area"].eq(area)]
+        lat, lon = float(pts["Latitude"].median()), float(pts["Longitude"].median())
+    elif mode == "Enter coordinates":
+        lat = st.number_input("Latitude", -90.0, 90.0, 17.7289, format="%.6f")
+        lon = st.number_input("Longitude", -180.0, 180.0, 83.3147, format="%.6f")
+    elif get_geolocation is None:
+        st.warning("Run: pip install streamlit-js-eval, then restart the app.")
     else:
-
-        lat = st.number_input(
-            "Latitude",
-            min_value=-90.0,
-            max_value=90.0,
-            value=17.7289,
-            format="%.6f"
-        )
-
-        lon = st.number_input(
-            "Longitude",
-            min_value=-180.0,
-            max_value=180.0,
-            value=83.3147,
-            format="%.6f"
-        )
-
-    radius = st.selectbox(
-        "Search radius (km)",
-        [1, 3, 5, 10, 20],
-        index=2
-    )
-
-    # Find nearby shops button
-
-    if st.button(
-        "🔍 Find Nearby Shops",
-        type="primary"
-    ):
-
-        st.session_state["nearby_search"] = (
-            lat,
-            lon,
-            radius
-        )
-
-        st.session_state["nearby_map"] = False
-
-    if "nearby_search" in st.session_state:
-
-        (
-            search_lat,
-            search_lon,
-            search_radius
-        ) = st.session_state["nearby_search"]
-
-        result = mapped.copy()
-
-        # Calculate distances
-
-        result["Distance (km)"] = distance_km(
-            search_lat,
-            search_lon,
-            result["Latitude"],
-            result["Longitude"]
-        )
-
-        # Filter by radius
-
-        result = result[
-            result["Distance (km)"]
-            <= search_radius
-        ]
-
-        # Sort nearest shops first
-
-        result = result.sort_values(
-            "Distance (km)"
-        )
-
-        st.subheader(
-            "Nearby Jewellery Shops"
-        )
-
-        st.caption(
-            f"{len(result)} shops within "
-            f"{search_radius} km."
-        )
-
-        if result.empty:
-
-            st.info(
-                "No shops found. "
-                "Try a larger radius."
-            )
-
+        location = get_geolocation()
+        if location and "coords" in location:
+            lat, lon = location["coords"]["latitude"], location["coords"]["longitude"]
+            st.success("Location found.")
         else:
-
-            display = result[
-                [
-                    "Shop Name",
-                    "Area",
-                    "Address",
-                    "Phone",
-                    "Distance (km)"
-                ]
-            ].copy()
-
-            display["Distance (km)"] = (
-                display["Distance (km)"]
-                .round(2)
-            )
-
-            st.dataframe(
-                display,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            # View map button
-
-            if st.button(
-                "🗺️ View locations on map"
-            ):
-
-                st.session_state["nearby_map"] = True
-
-            if st.session_state.get(
-                "nearby_map",
-                False
-            ):
-
-                show_map(
-                    result,
-                    "nearby_map_view",
-                    (
-                        search_lat,
-                        search_lon
-                    )
-                )
-
-            st.caption(
-                "Distances are straight-line "
-                "estimates, not driving distances."
-            )
-
-
-# ==================================================
-# PAGE 5 - SHOP MAP
-# ==================================================
-
-elif page == "🗺️ Shop Map":
-
-    st.header("Shop Map")
-
-    if mapped.empty:
-
-        st.warning(
-            "No valid coordinates are available."
-        )
-
-    else:
-
-        area = st.selectbox(
-            "Filter by area",
-            ["All areas"]
-            +
-            sorted(
-                mapped["Area"]
-                .unique()
-                .tolist()
-            )
-        )
-
-        if area == "All areas":
-
-            selected = mapped
-
-        else:
-
-            selected = mapped[
-                mapped["Area"].eq(area)
-            ]
-
-        st.caption(
-            f"Showing {len(selected)} map markers."
-        )
-
-        show_map(
-            selected,
-            "all_shops_map"
-        )
-
-
-# ==================================================
-# PAGE 6 - DBSCAN CLUSTERING
-# ==================================================
-
-elif page == "🤖 Clustering":
-
-    st.header(
-        "DBSCAN Shop Clusters"
-    )
-
-    st.write(
-        "Group shops using their "
-        "geographic coordinates."
-    )
-
-    if len(mapped) < 2:
-
-        st.warning(
-            "At least two records with "
-            "coordinates are needed."
-        )
-
+            st.info("Allow location access in your browser, or choose an area instead.")
+    if lat is None:
         st.stop()
-
-    # DBSCAN parameters
-
-    eps_km = st.slider(
-        "Neighborhood radius (km)",
-        0.1,
-        5.0,
-        1.0,
-        0.1
-    )
-
-    min_samples = st.slider(
-        "Minimum shops per cluster",
-        2,
-        10,
-        3
-    )
-
-    clustered = mapped.copy()
-
-    # Convert coordinates to radians
-
-    coords = np.radians(
-        clustered[
-            [
-                "Latitude",
-                "Longitude"
-            ]
-        ].to_numpy()
-    )
-
-    # Train DBSCAN
-
-    model = DBSCAN(
-        eps=eps_km / EARTH_RADIUS_KM,
-        min_samples=min_samples,
-        metric="haversine"
-    )
-
-    clustered["Cluster"] = (
-        model.fit_predict(coords)
-    )
-
-    labels = clustered["Cluster"]
 
     a, b, c = st.columns(3)
+    radius = a.slider("Distance (km)", 1, 20, 5)
+    limit = b.slider("Number of shops", 3, 20, 6)
+    phone_only = c.toggle("Only shops with phone")
+    name = st.text_input("Search shop name")
 
-    a.metric(
-        "Clusters",
-        labels[labels >= 0].nunique()
-    )
+    result = mapped.copy()
+    result["Distance (km)"] = distance_km(lat, lon, result["Latitude"], result["Longitude"])
+    result = result[result["Distance (km)"] <= radius]
+    if phone_only:
+        result = result[result["Phone"].ne(NO_PHONE)]
+    if name:
+        result = result[result["Shop Name"].str.contains(name, case=False, regex=False)]
+    result = result.sort_values("Distance (km)").head(limit)
 
-    b.metric(
-        "Grouped Shops",
-        (labels >= 0).sum()
-    )
+    if result.empty:
+        st.info("No shops found. Increase the distance or clear the filters.")
+    else:
+        cards, on_map = st.tabs(["Shop cards", "Map"])
+        with cards:
+            cols = st.columns(2)
+            for n, (i, row) in enumerate(result.iterrows()):
+                with cols[n % 2]:
+                    shop_card(i, row)
+        with on_map:
+            show_map(result, "nearby_map", [lat, lon], radius=radius)
+        download("Download these results", result, "nearby_shops.csv")
+        st.caption("Distances are straight-line estimates, not driving distances.")
+     elif page == "🗺️ Shop Map":
+    area = st.selectbox("Filter by area", ["All areas"] + sorted(mapped["Area"].unique()))
+    selected = mapped if area == "All areas" else mapped[mapped["Area"].eq(area)]
+    st.caption(f"{len(selected)} shops. Click a marker to see its details below the map.")
+    clicked = (show_map(selected, "all_map") or {}).get("last_object_clicked_tooltip")
+    if clicked:
+        for i, row in selected[selected["Shop Name"].map(escape).eq(clicked)].iterrows():
+            shop_card(i, row)
 
-    c.metric(
-        "Noise Points",
-        (labels == -1).sum()
-    )
+elif page == "📂 Raw Dataset":
+    st.write(f"Original records: {len(raw)}")
+    table(raw)
+    download("Download raw CSV", raw, "raw_shops.csv")
 
-    st.caption(
-        "Cluster -1 means a point "
-        "was classified as noise."
-    )
+elif page == "🧹 Data Cleaning":
+    a, b, c = st.columns(3)
+    a.metric("Before cleaning", len(raw))
+    b.metric("After cleaning", len(clean))
+    c.metric("Removed rows", len(raw) - len(clean))
+    st.write("Cleaning removes extra spaces and duplicate branches, standardizes area names, "
+             "fills missing phone numbers and validates coordinates.")
+    before, after = st.tabs(["Before", "After"])
+    with before:
+        table(raw)
+    with after:
+        table(clean)
+    st.subheader("Missing values after cleaning")
+    st.dataframe(clean.isna().sum().rename("Missing"), use_container_width=True)
+    download("Download cleaned CSV", clean, "cleaned_shops.csv")
 
-    st.subheader("Cluster Results")
+elif page == "🤖 Clustering":
+    if len(mapped) < 2:
+        st.warning("At least two records with coordinates are needed.")
+        st.stop()
+    eps = st.slider("Neighbourhood radius (km)", 0.1, 5.0, 1.0, 0.1)
+    min_samples = st.slider("Minimum shops per cluster", 2, 10, 3)
+    clustered = mapped.copy()
+    model = DBSCAN(eps=eps / EARTH_RADIUS_KM, min_samples=min_samples, metric="haversine")
+    clustered["Cluster"] = model.fit_predict(np.radians(clustered[["Latitude", "Longitude"]].to_numpy()))
+    labels = clustered["Cluster"]
+    a, b, c = st.columns(3)
+    a.metric("Clusters", labels[labels >= 0].nunique())
+    b.metric("Grouped shops", int((labels >= 0).sum()))
+    c.metric("Noise points", int((labels == -1).sum()))
+    show_map(clustered, "cluster_map", cluster_col="Cluster")
+    st.caption("Cluster -1 (grey) means noise.")
+    table(clustered[["Shop Name", "Area", "Cluster", "Latitude", "Longitude"]])
+    download("Download cluster results", clustered, "shop_clusters.csv")
 
-    st.dataframe(
-        clustered[
-            [
-                "Shop Name",
-                "Area",
-                "Cluster",
-                "Latitude",
-                "Longitude"
-            ]
-        ],
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.subheader("Cluster Map")
-
-    show_map(
-        clustered,
-        "cluster_map",
-        cluster_col="Cluster"
-    )
-
-    st.download_button(
-        "Download Cluster Results",
-        csv_bytes(clustered),
-        "shop_clusters.csv",
-        "text/csv"
-    )
-
-
-# ==================================================
-# PAGE 7 - ANALYTICS
-# ==================================================
-
-elif page == "📊 Analytics":
-
-    st.header("Analytics")
-
-    counts = (
-        clean["Area"]
-        .value_counts()
-        .rename_axis("Area")
-        .reset_index(name="Shops")
-    )
-
-    st.subheader(
-        "Area Wise Shop Counts"
-    )
-
-    st.bar_chart(
-        counts.set_index("Area")
-    )
-
-    st.dataframe(
-        counts,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.subheader(
-        "Data Coverage"
-    )
-
-    coverage = pd.DataFrame({
-
-        "Field": [
-            "Coordinates",
-            "Phone"
-        ],
-
-        "Available": [
-            len(mapped),
-            int(
-                clean["Phone"]
-                .ne("Not available")
-                .sum()
-            )
-        ],
-
-        "Unavailable": [
-            len(clean) - len(mapped),
-            int(
-                clean["Phone"]
-                .eq("Not available")
-                .sum()
-            )
-        ]
-
-    }).set_index("Field")
-
-    st.bar_chart(coverage)
+else:
+    top = st.slider("Areas to show", 1, max(len(counts), 2), min(10, len(counts)))
+    st.subheader("Shops by area")
+    st.bar_chart(counts.head(top).set_index("Area"), color="#6B1541")
+    table(counts)
+    st.subheader("Data coverage")
+    phones = int(clean["Phone"].ne(NO_PHONE).sum())
+    st.progress(len(mapped) / max(len(clean), 1), text=f"Coordinates: {len(mapped)} of {len(clean)}")
+    st.progress(phones / max(len(clean), 1), text=f"Phone numbers: {phones} of {len(clean)}")
+    [theme]
+base = "light"
+primaryColor = "#6B1541"
+backgroundColor = "#FBFAF8"
+secondaryBackgroundColor = "#F3ECEF"
+textColor = "#231A20"
+        
+    
+    
