@@ -352,3 +352,1384 @@ distances, not road distances. Browser location requires user permission and a s
 (or localhost). No background tracking is performed.
 </div>
 """, unsafe_allow_html=True)
+
+# ==========================================
+# PART 2 - REAL-WORLD DATA COLLECTION
+# ==========================================
+
+st.divider()
+st.header("🌐 Jewellery Shop Data Collection")
+
+st.write(
+    "Fetch available jewellery shop listings "
+    "from OpenStreetMap for Visakhapatnam."
+)
+
+OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+
+# Visakhapatnam approximate bounding box
+OVERPASS_QUERY = """
+[out:json][timeout:60];
+(
+  nwr["shop"="jewelry"](17.55,83.00,17.90,83.35);
+  nwr["shop"="jewellery"](17.55,83.00,17.90,83.35);
+);
+out center tags;
+"""
+
+def fetch_jewellery_shops():
+
+    response = requests.post(
+        OVERPASS_URL,
+        data={"data": OVERPASS_QUERY},
+        timeout=90
+    )
+
+    response.raise_for_status()
+    data = response.json()
+
+    shops = []
+
+    for item in data.get("elements", []):
+
+        tags = item.get("tags", {})
+
+        # Extract coordinates
+        if item["type"] == "node":
+            latitude = item.get("lat")
+            longitude = item.get("lon")
+        else:
+            center = item.get("center", {})
+            latitude = center.get("lat")
+            longitude = center.get("lon")
+
+        if latitude is None or longitude is None:
+            continue
+
+        shop_name = tags.get("name", "Unknown Shop")
+
+        address_parts = [
+            tags.get("addr:housenumber", ""),
+            tags.get("addr:street", ""),
+            tags.get("addr:suburb", ""),
+            tags.get("addr:city", "Visakhapatnam")
+        ]
+
+        address = ", ".join(
+            part for part in address_parts if part
+        )
+
+        shops.append({
+            "Shop_ID": f'{item["type"]}_{item["id"]}',
+            "Shop_Name": shop_name,
+            "Address": address,
+            "Area": tags.get(
+                "addr:suburb",
+                tags.get("addr:district", "Not Available")
+            ),
+            "Latitude": latitude,
+            "Longitude": longitude,
+            "Phone": tags.get(
+                "phone",
+                tags.get("contact:phone", "Not Available")
+            ),
+            "Website": tags.get(
+                "website",
+                tags.get("contact:website", "Not Available")
+            ),
+            "Source": "OpenStreetMap",
+            "OSM_ID": item["id"]
+        })
+
+    return pd.DataFrame(shops)
+
+
+# FETCH BUTTON
+if st.button("🔍 Fetch Jewellery Shops", use_container_width=True):
+
+    try:
+        with st.spinner("Fetching real-world shop listings..."):
+
+            df = fetch_jewellery_shops()
+
+            if not df.empty:
+
+                # Remove duplicate records
+                df = df.drop_duplicates(
+                    subset=["Shop_ID"]
+                )
+
+                # Save CSV
+                df.to_csv(
+                    "vizag_jewellery_shops.csv",
+                    index=False
+                )
+
+                st.session_state["shop_data"] = df
+
+                st.success(
+                    f"Successfully fetched {len(df)} listings!"
+                )
+
+            else:
+                st.warning(
+                    "No jewellery listings found in this area."
+                )
+
+    except requests.exceptions.RequestException as error:
+        st.error(f"Data collection error: {error}")
+
+    except Exception as error:
+        st.error(f"Unexpected error: {error}")
+
+
+# DISPLAY DATA
+if "shop_data" in st.session_state:
+
+    shop_df = st.session_state["shop_data"]
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric("Total Listings", len(shop_df))
+
+    col2.metric(
+        "Available Coordinates",
+        shop_df[["Latitude", "Longitude"]]
+        .dropna()
+        .shape[0]
+    )
+
+    col3.metric(
+        "Unique Shops",
+        shop_df["Shop_Name"].nunique()
+    )
+
+    st.subheader("📋 Collected Shop Directory")
+
+    st.dataframe(
+        shop_df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    csv_data = shop_df.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        "⬇️ Download Shop Dataset",
+        data=csv_data,
+        file_name="vizag_jewellery_shops.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+# ==========================================
+# PART 3 - DATA CLEANING & VALIDATION
+# ==========================================
+
+st.divider()
+st.header("🧹 Data Cleaning & Validation")
+
+st.write(
+    "Clean, validate and prepare jewellery shop records."
+)
+
+if "shop_data" in st.session_state:
+
+    raw_df = st.session_state["shop_data"].copy()
+
+    st.subheader("📊 Original Dataset")
+
+    col1, col2 = st.columns(2)
+
+    col1.metric("Original Records", len(raw_df))
+
+    col2.metric(
+        "Duplicate Records",
+        int(raw_df.duplicated(subset=["Shop_ID"]).sum())
+    )
+
+    # --------------------------------------
+    # CLEANING PROCESS
+    # --------------------------------------
+
+    clean_df = raw_df.copy()
+
+    # Remove duplicate IDs
+    clean_df = clean_df.drop_duplicates(
+        subset=["Shop_ID"]
+    )
+
+    # Clean text columns
+    text_columns = [
+        "Shop_Name",
+        "Address",
+        "Area",
+        "Phone",
+        "Website"
+    ]
+
+    for column in text_columns:
+
+        clean_df[column] = (
+            clean_df[column]
+            .fillna("")
+            .astype(str)
+            .str.strip()
+        )
+
+    # Remove records without shop names
+    clean_df = clean_df[
+        (clean_df["Shop_Name"] != "") &
+        (clean_df["Shop_Name"].str.lower() != "unknown shop")
+    ]
+
+    # Convert coordinates into numeric values
+    clean_df["Latitude"] = pd.to_numeric(
+        clean_df["Latitude"],
+        errors="coerce"
+    )
+
+    clean_df["Longitude"] = pd.to_numeric(
+        clean_df["Longitude"],
+        errors="coerce"
+    )
+
+    # Validate coordinates
+    valid_coordinates = (
+        clean_df["Latitude"].between(-90, 90) &
+        clean_df["Longitude"].between(-180, 180)
+    )
+
+    clean_df.loc[
+        ~valid_coordinates,
+        ["Latitude", "Longitude"]
+    ] = np.nan
+
+    # Standardize empty values
+    for column in ["Phone", "Website", "Address", "Area"]:
+
+        clean_df[column] = clean_df[column].replace(
+            "", "Not Available"
+        )
+
+    # Add validation status
+    clean_df["Coordinate_Status"] = np.where(
+        clean_df["Latitude"].notna() &
+        clean_df["Longitude"].notna(),
+        "Available",
+        "Missing"
+    )
+
+    # --------------------------------------
+    # CLEANING REPORT
+    # --------------------------------------
+
+    st.subheader("✨ Cleaning Results")
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric("Clean Records", len(clean_df))
+
+    col2.metric(
+        "Removed Records",
+        len(raw_df) - len(clean_df)
+    )
+
+    col3.metric(
+        "Valid Coordinates",
+        int(
+            (clean_df["Coordinate_Status"] == "Available").sum()
+        )
+    )
+
+    col4.metric(
+        "Missing Coordinates",
+        int(
+            (clean_df["Coordinate_Status"] == "Missing").sum()
+        )
+    )
+
+    st.subheader("📋 Cleaned Dataset")
+
+    st.dataframe(
+        clean_df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # --------------------------------------
+    # SAVE CLEAN DATA
+    # --------------------------------------
+
+    st.session_state["clean_data"] = clean_df
+
+    clean_csv = clean_df.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        "⬇️ Download Cleaned Dataset",
+        data=clean_csv,
+        file_name="vizag_jewellery_shops_cleaned.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    st.success("Data cleaning completed successfully!")
+
+else:
+
+    st.warning(
+        "First complete Part 2 and fetch jewellery shop data."
+    )
+
+# ==========================================
+# PART 4 - LIVE LOCATION DETECTION
+# ==========================================
+
+st.divider()
+
+st.header("📍 Live Location Detection")
+
+st.write(
+    "Allow browser location permission to find "
+    "your current location."
+)
+
+st.info(
+    "Live GPS works on HTTPS websites or localhost. "
+    "Your browser will ask permission."
+)
+
+# Initialize location state
+if "user_latitude" not in st.session_state:
+    st.session_state.user_latitude = None
+
+if "user_longitude" not in st.session_state:
+    st.session_state.user_longitude = None
+
+# ------------------------------------------
+# LIVE GPS
+# ------------------------------------------
+
+st.subheader("🌍 Detect My Current Location")
+
+location_data = streamlit_geolocation()
+
+if location_data:
+
+    latitude = location_data.get("latitude")
+    longitude = location_data.get("longitude")
+
+    if latitude is not None and longitude is not None:
+
+        st.session_state.user_latitude = float(latitude)
+        st.session_state.user_longitude = float(longitude)
+
+        st.success("Current location detected successfully!")
+
+# ------------------------------------------
+# MANUAL LOCATION
+# ------------------------------------------
+
+st.subheader("✏️ Manual Location Entry")
+
+col1, col2 = st.columns(2)
+
+with col1:
+
+    manual_lat = st.number_input(
+        "Enter Latitude",
+        min_value=-90.0,
+        max_value=90.0,
+        value=17.6868,
+        format="%.6f"
+    )
+
+with col2:
+
+    manual_lon = st.number_input(
+        "Enter Longitude",
+        min_value=-180.0,
+        max_value=180.0,
+        value=83.2185,
+        format="%.6f"
+    )
+
+if st.button("📌 Use Manual Location"):
+
+    st.session_state.user_latitude = manual_lat
+    st.session_state.user_longitude = manual_lon
+
+    st.success("Manual location saved!")
+
+# ------------------------------------------
+# DISPLAY LOCATION
+# ------------------------------------------
+
+if (
+    st.session_state.user_latitude is not None
+    and st.session_state.user_longitude is not None
+):
+
+    st.subheader("📌 Your Location Details")
+
+    col1, col2 = st.columns(2)
+
+    col1.metric(
+        "Latitude",
+        f"{st.session_state.user_latitude:.6f}"
+    )
+
+    col2.metric(
+        "Longitude",
+        f"{st.session_state.user_longitude:.6f}"
+    )
+
+    st.success("Location is ready for distance analysis.")
+
+else:
+
+    st.warning(
+        "Location not detected yet. Allow GPS permission "
+        "or enter coordinates manually."
+    )
+
+# ==========================================
+# PART 5 - DISTANCE CALCULATION
+# ==========================================
+
+st.divider()
+
+st.header("📏 Nearby Jewellery Shop Finder")
+
+st.write(
+    "Find jewellery shops near your current location."
+)
+
+# ------------------------------------------
+# HAVERSINE DISTANCE FUNCTION
+# ------------------------------------------
+
+def calculate_distance(lat1, lon1, lat2, lon2):
+
+    earth_radius = 6371
+
+    lat1 = math.radians(lat1)
+    lon1 = math.radians(lon1)
+
+    lat2 = math.radians(lat2)
+    lon2 = math.radians(lon2)
+
+    delta_lat = lat2 - lat1
+    delta_lon = lon2 - lon1
+
+    a = (
+        math.sin(delta_lat / 2) ** 2
+        + math.cos(lat1)
+        * math.cos(lat2)
+        * math.sin(delta_lon / 2) ** 2
+    )
+
+    c = 2 * math.atan2(
+        math.sqrt(a),
+        math.sqrt(1 - a)
+    )
+
+    return earth_radius * c
+
+
+# ------------------------------------------
+# CHECK LOCATION AND DATA
+# ------------------------------------------
+
+if (
+    "clean_data" in st.session_state
+    and st.session_state.user_latitude is not None
+    and st.session_state.user_longitude is not None
+):
+
+    distance_df = st.session_state["clean_data"].copy()
+
+    user_lat = st.session_state.user_latitude
+    user_lon = st.session_state.user_longitude
+
+    # Remove missing coordinates
+    distance_df = distance_df.dropna(
+        subset=["Latitude", "Longitude"]
+    ).copy()
+
+    if not distance_df.empty:
+
+        # ----------------------------------
+        # CALCULATE DISTANCE
+        # ----------------------------------
+
+        distance_df["Distance_KM"] = distance_df.apply(
+            lambda row: calculate_distance(
+                user_lat,
+                user_lon,
+                float(row["Latitude"]),
+                float(row["Longitude"])
+            ),
+            axis=1
+        )
+
+        # Sort nearest to farthest
+        distance_df = distance_df.sort_values(
+            by="Distance_KM"
+        )
+
+        # ----------------------------------
+        # FILTER OPTIONS
+        # ----------------------------------
+
+        st.subheader("🔎 Search Nearby Shops")
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+
+            radius = st.selectbox(
+                "Select Search Radius",
+                [1, 3, 5, 10, 20, 50],
+                index=3
+            )
+
+        with col2:
+
+            search_name = st.text_input(
+                "Search Shop Name",
+                placeholder="Enter jewellery shop name"
+            )
+
+        # Apply radius filter
+        nearby_df = distance_df[
+            distance_df["Distance_KM"] <= radius
+        ].copy()
+
+        # Apply name filter
+        if search_name.strip():
+
+            nearby_df = nearby_df[
+                nearby_df["Shop_Name"].str.contains(
+                    search_name,
+                    case=False,
+                    na=False
+                )
+            ]
+
+        # ----------------------------------
+        # NEAREST SHOP
+        # ----------------------------------
+
+        st.subheader("🏆 Nearest Jewellery Shop")
+
+        nearest_shop = distance_df.iloc[0]
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric(
+            "Nearest Shop",
+            str(nearest_shop["Shop_Name"])
+        )
+
+        col2.metric(
+            "Distance",
+            f'{nearest_shop["Distance_KM"]:.2f} KM'
+        )
+
+        col3.metric(
+            "Nearby Shops",
+            len(nearby_df)
+        )
+
+        # ----------------------------------
+        # NEARBY SHOP RESULTS
+        # ----------------------------------
+
+        st.subheader(
+            f"📍 Shops Within {radius} KM"
+        )
+
+        if not nearby_df.empty:
+
+            nearby_df["Distance_KM"] = nearby_df[
+                "Distance_KM"
+            ].round(2)
+
+            display_columns = [
+                "Shop_Name",
+                "Area",
+                "Address",
+                "Distance_KM",
+                "Phone"
+            ]
+
+            st.dataframe(
+                nearby_df[display_columns],
+                use_container_width=True,
+                hide_index=True
+            )
+
+            # Download results
+            nearby_csv = nearby_df.to_csv(
+                index=False
+            ).encode("utf-8")
+
+            st.download_button(
+                "⬇️ Download Nearby Shops",
+                data=nearby_csv,
+                file_name="nearby_jewellery_shops.csv",
+                mime="text/csv"
+            )
+
+        else:
+
+            st.warning(
+                f"No shops found within {radius} KM."
+            )
+
+        # ----------------------------------
+        # DISTANCE CHART
+        # ----------------------------------
+
+        st.subheader("📊 Distance Analysis")
+
+        chart_data = distance_df.head(10).copy()
+
+        fig = px.bar(
+            chart_data,
+            x="Shop_Name",
+            y="Distance_KM",
+            title="10 Nearest Jewellery Shops",
+            color="Distance_KM",
+            color_continuous_scale=[
+                "#20C9B7",
+                "#DDB45D",
+                "#9277E8"
+            ],
+            template="plotly_dark"
+        )
+
+        fig.update_layout(
+            paper_bgcolor="#0B1424",
+            plot_bgcolor="#14243A",
+            font_color="#F0F3F8",
+            xaxis_title="Jewellery Shops",
+            yaxis_title="Distance (KM)"
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+
+    else:
+
+        st.warning(
+            "No shops have valid coordinates. "
+            "Check the dataset first."
+        )
+
+else:
+
+    st.warning(
+        "Complete Part 2, Part 3 and Part 4 first. "
+        "Fetch shop data and set your location."
+    )
+
+# ==========================================
+# PART 6 - INTERACTIVE MAP
+# ==========================================
+
+st.divider()
+
+st.header("🗺️ Interactive Jewellery Shop Map")
+
+st.write(
+    "Explore jewellery shops and your current location."
+)
+
+if (
+    "clean_data" in st.session_state
+    and st.session_state.user_latitude is not None
+    and st.session_state.user_longitude is not None
+):
+
+    map_df = st.session_state["clean_data"].copy()
+
+    # Keep only valid coordinates
+    map_df = map_df.dropna(
+        subset=["Latitude", "Longitude"]
+    )
+
+    if not map_df.empty:
+
+        user_lat = st.session_state.user_latitude
+        user_lon = st.session_state.user_longitude
+
+        # ----------------------------------
+        # CREATE MAP
+        # ----------------------------------
+
+        jewellery_map = folium.Map(
+            location=[user_lat, user_lon],
+            zoom_start=13,
+            tiles="CartoDB positron"
+        )
+
+        # ----------------------------------
+        # USER LOCATION MARKER
+        # ----------------------------------
+
+        folium.Marker(
+            location=[user_lat, user_lon],
+            popup="Your Current Location",
+            tooltip="You are here",
+            icon=folium.Icon(
+                color="blue",
+                icon="user",
+                prefix="fa"
+            )
+        ).add_to(jewellery_map)
+
+        # ----------------------------------
+        # SHOP MARKERS
+        # ----------------------------------
+
+        for _, shop in map_df.iterrows():
+
+            shop_name = str(shop["Shop_Name"])
+            address = str(shop["Address"])
+            area = str(shop["Area"])
+            phone = str(shop["Phone"])
+
+            popup_html = f"""
+            <div style="width:220px">
+                <h4>{shop_name}</h4>
+                <b>Area:</b> {area}<br>
+                <b>Address:</b> {address}<br>
+                <b>Phone:</b> {phone}<br>
+                <b>Latitude:</b> {shop['Latitude']}<br>
+                <b>Longitude:</b> {shop['Longitude']}
+            </div>
+            """
+
+            folium.Marker(
+                location=[
+                    shop["Latitude"],
+                    shop["Longitude"]
+                ],
+                popup=folium.Popup(
+                    popup_html,
+                    max_width=300
+                ),
+                tooltip=shop_name,
+                icon=folium.Icon(
+                    color="orange",
+                    icon="shopping-bag",
+                    prefix="fa"
+                )
+            ).add_to(jewellery_map)
+
+        # ----------------------------------
+        # DISPLAY MAP
+        # ----------------------------------
+
+        st.subheader("📍 Shop Location Explorer")
+
+        st_folium(
+            jewellery_map,
+            width=None,
+            height=600,
+            use_container_width=True
+        )
+
+        # ----------------------------------
+        # MAP LEGEND
+        # ----------------------------------
+
+        col1, col2 = st.columns(2)
+
+        with col1:
+            st.info("🔵 Blue Marker – Your Location")
+
+        with col2:
+            st.warning("🟠 Orange Marker – Jewellery Shop")
+
+        st.success(
+            f"Displaying {len(map_df)} mapped shop locations."
+        )
+
+    else:
+
+        st.warning(
+            "No valid shop coordinates available for mapping."
+        )
+
+else:
+
+    st.warning(
+        "Please complete Parts 2, 3 and 4 before opening the map."
+    )
+
+# ==========================================
+# PART 7 - PROFESSIONAL ANALYTICS DASHBOARD
+# ==========================================
+
+st.divider()
+
+st.header("📊 Jewellery Business Analytics")
+
+st.write(
+    "Explore jewellery shop statistics across Visakhapatnam."
+)
+
+if "clean_data" in st.session_state:
+
+    analytics_df = st.session_state["clean_data"].copy()
+
+    # --------------------------------------
+    # DATA PREPARATION
+    # --------------------------------------
+
+    analytics_df["Area"] = (
+        analytics_df["Area"]
+        .fillna("Not Available")
+        .astype(str)
+    )
+
+    analytics_df["Shop_Name"] = (
+        analytics_df["Shop_Name"]
+        .fillna("Unknown")
+        .astype(str)
+    )
+
+    valid_gps = analytics_df.dropna(
+        subset=["Latitude", "Longitude"]
+    )
+
+    total_shops = len(analytics_df)
+
+    total_areas = analytics_df[
+        analytics_df["Area"] != "Not Available"
+    ]["Area"].nunique()
+
+    gps_shops = len(valid_gps)
+
+    missing_gps = total_shops - gps_shops
+
+    # --------------------------------------
+    # KPI CARDS
+    # --------------------------------------
+
+    st.subheader("📌 Key Performance Indicators")
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Total Shops",
+        total_shops
+    )
+
+    col2.metric(
+        "Areas Covered",
+        total_areas
+    )
+
+    col3.metric(
+        "GPS Available",
+        gps_shops
+    )
+
+    col4.metric(
+        "GPS Missing",
+        missing_gps
+    )
+
+    st.divider()
+
+    # --------------------------------------
+    # AREA FILTER
+    # --------------------------------------
+
+    st.subheader("🔎 Analytics Filters")
+
+    available_areas = sorted(
+        analytics_df["Area"].unique().tolist()
+    )
+
+    selected_areas = st.multiselect(
+        "Select Areas",
+        available_areas,
+        default=available_areas
+    )
+
+    filtered_df = analytics_df[
+        analytics_df["Area"].isin(selected_areas)
+    ].copy()
+
+    # --------------------------------------
+    # AREA-WISE ANALYSIS
+    # --------------------------------------
+
+    st.subheader("📍 Area-wise Shop Distribution")
+
+    area_counts = (
+        filtered_df.groupby("Area")
+        .size()
+        .reset_index(name="Shop_Count")
+        .sort_values("Shop_Count", ascending=False)
+    )
+
+    if not area_counts.empty:
+
+        fig_area = px.bar(
+            area_counts,
+            x="Area",
+            y="Shop_Count",
+            color="Shop_Count",
+            title="Jewellery Shops by Area",
+            color_continuous_scale=[
+                "#20C9B7",
+                "#DDB45D",
+                "#9277E8"
+            ],
+            template="plotly_dark"
+        )
+
+        fig_area.update_layout(
+            paper_bgcolor="#0B1424",
+            plot_bgcolor="#14243A",
+            font_color="#F0F3F8",
+            xaxis_title="Area",
+            yaxis_title="Number of Shops"
+        )
+
+        st.plotly_chart(
+            fig_area,
+            use_container_width=True
+        )
+
+    else:
+
+        st.info("No area records available.")
+
+    # --------------------------------------
+    # TOP AREAS
+    # --------------------------------------
+
+    st.subheader("🏆 Top Jewellery Shop Areas")
+
+    top_areas = area_counts.head(10)
+
+    if not top_areas.empty:
+
+        fig_top = px.pie(
+            top_areas,
+            names="Area",
+            values="Shop_Count",
+            title="Top 10 Areas by Shop Count",
+            hole=0.45,
+            template="plotly_dark",
+            color_discrete_sequence=[
+                "#DDB45D",
+                "#20C9B7",
+                "#9277E8",
+                "#FF7B72",
+                "#5B9BD5",
+                "#E8A0BF"
+            ]
+        )
+
+        fig_top.update_layout(
+            paper_bgcolor="#0B1424",
+            font_color="#F0F3F8"
+        )
+
+        st.plotly_chart(
+            fig_top,
+            use_container_width=True
+        )
+
+    # --------------------------------------
+    # GPS DATA QUALITY
+    # --------------------------------------
+
+    st.subheader("🌐 Location Data Quality")
+
+    gps_quality = pd.DataFrame({
+        "GPS Status": [
+            "Available",
+            "Missing"
+        ],
+        "Records": [
+            gps_shops,
+            missing_gps
+        ]
+    })
+
+    fig_gps = px.bar(
+        gps_quality,
+        x="GPS Status",
+        y="Records",
+        color="GPS Status",
+        title="GPS Coordinate Availability",
+        color_discrete_map={
+            "Available": "#20C9B7",
+            "Missing": "#FF7B72"
+        },
+        template="plotly_dark"
+    )
+
+    fig_gps.update_layout(
+        paper_bgcolor="#0B1424",
+        plot_bgcolor="#14243A",
+        font_color="#F0F3F8"
+    )
+
+    st.plotly_chart(
+        fig_gps,
+        use_container_width=True
+    )
+
+    # --------------------------------------
+    # DISTANCE ANALYTICS
+    # --------------------------------------
+
+    st.subheader("📏 Distance Analytics")
+
+    if (
+        st.session_state.user_latitude is not None
+        and st.session_state.user_longitude is not None
+        and not valid_gps.empty
+    ):
+
+        distance_analysis = valid_gps.copy()
+
+        user_lat = st.session_state.user_latitude
+        user_lon = st.session_state.user_longitude
+
+        distance_analysis["Distance_KM"] = (
+            distance_analysis.apply(
+                lambda row: calculate_distance(
+                    user_lat,
+                    user_lon,
+                    float(row["Latitude"]),
+                    float(row["Longitude"])
+                ),
+                axis=1
+            )
+        )
+
+        distance_analysis = distance_analysis.sort_values(
+            "Distance_KM"
+        )
+
+        fig_distance = px.histogram(
+            distance_analysis,
+            x="Distance_KM",
+            nbins=15,
+            title="Jewellery Shops Distance Distribution",
+            color_discrete_sequence=["#20C9B7"],
+            template="plotly_dark"
+        )
+
+        fig_distance.update_layout(
+            paper_bgcolor="#0B1424",
+            plot_bgcolor="#14243A",
+            font_color="#F0F3F8",
+            xaxis_title="Distance (KM)",
+            yaxis_title="Number of Shops"
+        )
+
+        st.plotly_chart(
+            fig_distance,
+            use_container_width=True
+        )
+
+        st.metric(
+            "Average Shop Distance",
+            f'{distance_analysis["Distance_KM"].mean():.2f} KM'
+        )
+
+    else:
+
+        st.info(
+            "Set your location and ensure shop coordinates "
+            "are available to view distance analytics."
+        )
+
+    # --------------------------------------
+    # FILTERED DATA TABLE
+    # --------------------------------------
+
+    st.subheader("📋 Filtered Shop Records")
+
+    st.dataframe(
+        filtered_df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # --------------------------------------
+    # EXPORT ANALYTICS
+    # --------------------------------------
+
+    analytics_csv = filtered_df.to_csv(
+        index=False
+    ).encode("utf-8")
+
+    st.download_button(
+        "⬇️ Download Analytics Data",
+        data=analytics_csv,
+        file_name="vizag_jewellery_analytics.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    st.success(
+        "Analytics dashboard generated successfully!"
+    )
+
+else:
+
+    st.warning(
+        "Please complete Part 2 and Part 3 first."
+    )
+
+# ==========================================
+# PART 8 - FINAL INTEGRATION & DATA MANAGEMENT
+# ==========================================
+
+st.divider()
+
+st.header("⚙️ Data Management Center")
+
+st.write(
+    "Upload, validate, preview and download "
+    "your jewellery shop datasets."
+)
+
+# ------------------------------------------
+# CSV UPLOAD
+# ------------------------------------------
+
+st.subheader("📂 Upload Jewellery Shop Dataset")
+
+uploaded_file = st.file_uploader(
+    "Choose a CSV file",
+    type=["csv"],
+    help="Upload a jewellery shop dataset in CSV format."
+)
+
+if uploaded_file is not None:
+
+    try:
+
+        uploaded_df = pd.read_csv(uploaded_file)
+
+        required_columns = [
+            "Shop_Name",
+            "Latitude",
+            "Longitude"
+        ]
+
+        missing_columns = [
+            column for column in required_columns
+            if column not in uploaded_df.columns
+        ]
+
+        if missing_columns:
+
+            st.error(
+                f"Missing required columns: {missing_columns}"
+            )
+
+        else:
+
+            uploaded_df["Latitude"] = pd.to_numeric(
+                uploaded_df["Latitude"],
+                errors="coerce"
+            )
+
+            uploaded_df["Longitude"] = pd.to_numeric(
+                uploaded_df["Longitude"],
+                errors="coerce"
+            )
+
+            # Validate coordinates
+            valid_coordinates = (
+                uploaded_df["Latitude"].between(-90, 90)
+                & uploaded_df["Longitude"].between(-180, 180)
+            )
+
+            uploaded_df.loc[
+                ~valid_coordinates,
+                ["Latitude", "Longitude"]
+            ] = np.nan
+
+            # Remove duplicate records
+            if "Shop_ID" in uploaded_df.columns:
+
+                uploaded_df = uploaded_df.drop_duplicates(
+                    subset=["Shop_ID"]
+                )
+
+            else:
+
+                uploaded_df = uploaded_df.drop_duplicates(
+                    subset=["Shop_Name", "Latitude", "Longitude"]
+                )
+
+            st.session_state["clean_data"] = uploaded_df
+            st.session_state["shop_data"] = uploaded_df
+
+            st.success(
+                "Dataset uploaded and validated successfully!"
+            )
+
+    except Exception as error:
+
+        st.error(f"Unable to process CSV: {error}")
+
+
+# ------------------------------------------
+# DATASET PREVIEW
+# ------------------------------------------
+
+if "clean_data" in st.session_state:
+
+    final_df = st.session_state["clean_data"].copy()
+
+    st.subheader("📊 Final Dataset Overview")
+
+    col1, col2, col3 = st.columns(3)
+
+    col1.metric(
+        "Total Records",
+        len(final_df)
+    )
+
+    col2.metric(
+        "Available Columns",
+        len(final_df.columns)
+    )
+
+    if {"Latitude", "Longitude"}.issubset(final_df.columns):
+
+        gps_count = len(
+            final_df.dropna(
+                subset=["Latitude", "Longitude"]
+            )
+        )
+
+    else:
+
+        gps_count = 0
+
+    col3.metric(
+        "GPS Records",
+        gps_count
+    )
+
+    st.subheader("📋 Dataset Preview")
+
+    st.dataframe(
+        final_df,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # --------------------------------------
+    # FINAL CSV DOWNLOAD
+    # --------------------------------------
+
+    final_csv = final_df.to_csv(
+        index=False
+    ).encode("utf-8")
+
+    st.download_button(
+        "⬇️ Download Final Dataset",
+        data=final_csv,
+        file_name="vizag_jewellery_final_dataset.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
+
+    # --------------------------------------
+    # PROJECT STATUS
+    # --------------------------------------
+
+    st.subheader("✅ Project Status")
+
+    status_items = [
+        "Project Setup",
+        "Shop Data Collection",
+        "Data Cleaning",
+        "Live Location Module",
+        "Distance Calculation",
+        "Interactive Map",
+        "Analytics Dashboard",
+        "Data Management"
+    ]
+
+    for item in status_items:
+
+        st.write(f"✅ {item}")
+
+    # --------------------------------------
+    # RESET DATA
+    # --------------------------------------
+
+    st.divider()
+
+    if st.button(
+        "🗑️ Reset Uploaded Dataset",
+        use_container_width=True
+    ):
+
+        for key in ["shop_data", "clean_data"]:
+            st.session_state.pop(key, None)
+
+        st.success(
+            "Dataset cleared from the current session. "
+            "Fetch or upload data again."
+        )
+
+        st.rerun()
+
+else:
+
+    st.info(
+        "Fetch shop listings in Part 2 or upload a CSV "
+        "to view the final dataset."
+    )
+
+
+# ------------------------------------------
+# FOOTER
+# ------------------------------------------
+
+st.divider()
+
+st.markdown(
+    """
+    <div style="text-align:center; padding:20px;">
+
+        <h3 style="color:#DDB45D;">
+            💎 Vizag Jewellery Shop Locator
+        </h3>
+
+        <p style="color:#20C9B7;">
+            Discover • Explore • Calculate • Analyze
+        </p>
+
+        <p style="color:#AAB7C7; font-size:13px;">
+            Built with Python, Streamlit, Pandas and Folium
+        </p>
+
+    </div>
+    """,
+    unsafe_allow_html=True
+)
+
