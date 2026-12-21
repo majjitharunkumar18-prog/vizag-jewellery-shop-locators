@@ -1,10 +1,6 @@
-
 streamlit
 pandas
 numpy
-requests
+scikit-learn
 folium
 streamlit-folium
-streamlit-geolocation
-plotly
-geopy
