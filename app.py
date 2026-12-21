@@ -17,6 +17,14 @@ except ImportError:
 st.set_page_config(page_title="Vizag Jewellery Finder", page_icon="💎", layout="wide")
 
 # ---------- COLOURS AND STYLES ----------
+THEME = {"theme.base": "light", "theme.primaryColor": "#6B1541",
+         "theme.backgroundColor": "#FBFAF8",
+         "theme.secondaryBackgroundColor": "#F3ECEF", "theme.textColor": "#231A20"}
+if st.get_option("theme.primaryColor") != THEME["theme.primaryColor"]:
+    for option, value in THEME.items():
+        st._config.set_option(option, value)
+    st.rerun()
+
 st.markdown("""<style>
 @import url('https://fonts.googleapis.com/css2?family=Marcellus&display=swap');
 h1,h2,h3 {font-family:'Marcellus',Georgia,serif; color:#6B1541 !important;}
@@ -34,6 +42,13 @@ h1 {border-bottom:3px solid #B8862B; padding-bottom:.4rem;}
     color:#FFF4D6 !important; font-weight:600;}
 .stButton button:hover, .stDownloadButton button:hover, .stLinkButton a:hover {
     background:#8E2258; border-color:#E0B24F;}
+.banner {background:linear-gradient(100deg,#3D0C26,#8E2258); border-bottom:5px solid #D4A437;
+    border-radius:12px; padding:22px 28px; margin-bottom:18px;}
+.banner .title {font-family:'Marcellus',Georgia,serif; color:#F9DC8C; font-size:2.3rem;}
+.banner .sub {color:#FFFFFF; font-size:1.05rem;}
+[data-testid="stWidgetLabel"] p {font-weight:600;}
+.stApp [data-testid="stMain"] [data-testid="stWidgetLabel"] p {color:#6B1541;}
+.stTabs [aria-selected="true"] p {color:#8E2258; font-weight:700;}
 </style>""", unsafe_allow_html=True)
 
 CSV_NAME = "vizag_55_shops_demo.csv"
@@ -41,6 +56,8 @@ CSV_PATH = Path(__file__).parent / CSV_NAME
 REQUIRED = ["Shop Name", "Area", "Address", "Phone", "Latitude", "Longitude", "Source URL"]
 EARTH_RADIUS_KM = 6371.0088
 NO_PHONE = "Not available"
+
+
 # ---------- DATA ----------
 def clean_data(raw):
     df = raw.copy()
@@ -92,7 +109,9 @@ def show_map(df, key, origin=None, cluster_col=None, radius=None):
                           fill_opacity=0.08).add_to(m)
     return st_folium(m, height=480, use_container_width=True, key=key,
                      returned_objects=["last_object_clicked_tooltip"])
-    def shop_card(i, row):
+
+
+def shop_card(i, row):
     with st.container(border=True):
         st.subheader(row["Shop Name"])
         distance = f"**{row['Distance (km)']:.2f} km** away, " if "Distance (km)" in row else ""
@@ -117,7 +136,7 @@ def download(label, df, name):
 
 
 def table(df):
-    st.dataframe(df, use_container_width=True, hide_index=True,
+    st.dataframe(df, width="stretch", hide_index=True,
                  column_config={"Source URL": st.column_config.LinkColumn(display_text="Open")})
 
 
@@ -152,10 +171,13 @@ clean = clean_data(raw)
 mapped = clean.dropna(subset=["Latitude", "Longitude"])
 counts = clean["Area"].value_counts().rename_axis("Area").reset_index(name="Shops")
 
-st.title("Vizag Jewellery Finder")
+st.markdown('<div class="banner"><div class="title">💎 Vizag Jewellery Finder</div>'
+            '<div class="sub">Explore shop records, clean data and find nearby shops.</div></div>',
+            unsafe_allow_html=True)
 if upload is None:
     st.info("Demo dataset: some coordinates are simulated, so distances and clusters are "
             "for demonstration until shop locations are verified.")
+
 # ---------- PAGES ----------
 if page == "🏠 Dashboard":
     a, b, c, d = st.columns(4)
@@ -206,6 +228,10 @@ elif page == "📍 Nearby Shops":
             st.info("Allow location access in your browser, or choose an area instead.")
     if lat is None:
         st.stop()
+    if st.button("🔍 Find Nearby Shops", type="primary"):
+        st.session_state["searched"] = True
+    if not st.session_state.get("searched"):
+        st.stop()
 
     a, b, c = st.columns(3)
     radius = a.slider("Distance (km)", 1, 20, 5)
@@ -235,7 +261,8 @@ elif page == "📍 Nearby Shops":
             show_map(result, "nearby_map", [lat, lon], radius=radius)
         download("Download these results", result, "nearby_shops.csv")
         st.caption("Distances are straight-line estimates, not driving distances.")
-     elif page == "🗺️ Shop Map":
+
+elif page == "🗺️ Shop Map":
     area = st.selectbox("Filter by area", ["All areas"] + sorted(mapped["Area"].unique()))
     selected = mapped if area == "All areas" else mapped[mapped["Area"].eq(area)]
     st.caption(f"{len(selected)} shops. Click a marker to see its details below the map.")
@@ -262,7 +289,7 @@ elif page == "🧹 Data Cleaning":
     with after:
         table(clean)
     st.subheader("Missing values after cleaning")
-    st.dataframe(clean.isna().sum().rename("Missing"), use_container_width=True)
+    st.dataframe(clean.isna().sum().rename("Missing"), width="stretch")
     download("Download cleaned CSV", clean, "cleaned_shops.csv")
 
 elif page == "🤖 Clustering":
@@ -293,12 +320,7 @@ else:
     phones = int(clean["Phone"].ne(NO_PHONE).sum())
     st.progress(len(mapped) / max(len(clean), 1), text=f"Coordinates: {len(mapped)} of {len(clean)}")
     st.progress(phones / max(len(clean), 1), text=f"Phone numbers: {phones} of {len(clean)}")
-    [theme]
-base = "light"
-primaryColor = "#6B1541"
-backgroundColor = "#FBFAF8"
-secondaryBackgroundColor = "#F3ECEF"
-textColor = "#231A20"
-        
-    
-    
+    st.bar_chart(pd.DataFrame(
+        {"Available": [len(mapped), phones],
+         "Unavailable": [len(clean) - len(mapped), len(clean) - phones]},
+        index=["Coordinates", "Phone"]), color=["#6B1541", "#D4A437"])
