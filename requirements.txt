@@ -1,6 +1,6 @@
 streamlit
 pandas
 numpy
-scikit-learn
 folium
+scikit-learn
 streamlit-folium
